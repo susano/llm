@@ -330,6 +330,8 @@ def register_models(register):
         api_engine = extra_model.get("api_engine")
         headers = extra_model.get("headers")
         reasoning = extra_model.get("reasoning")
+        timeout = extra_model.get("timeout")
+        max_retries = extra_model.get("max_retries")
         kwargs = {}
         if extra_model.get("can_stream") is False:
             kwargs["can_stream"] = False
@@ -359,6 +361,8 @@ def register_models(register):
             api_engine=api_engine,
             headers=headers,
             reasoning=reasoning,
+            timeout=timeout,
+            max_retries=max_retries,
             **kwargs,
         )
         chat_model = klass(**model_kwargs)
@@ -610,6 +614,7 @@ def build_options_class(
     verbosity=False,
     image_detail_original=False,
     chat_completions=False,
+    client_options=False,
 ):
     fields = {
         "json_object": (
@@ -630,6 +635,26 @@ def build_options_class(
                     "off; set to true to fall back to the Chat Completions code "
                     "path for compatibility."
                 ),
+                default=None,
+            ),
+        )
+    if client_options:
+        fields["timeout"] = (
+            Optional[float],
+            Field(
+                description=(
+                    "OpenAI SDK request timeout in seconds. Omit to use the "
+                    "SDK default."
+                ),
+                ge=0,
+                default=None,
+            ),
+        )
+        fields["max_retries"] = (
+            Optional[int],
+            Field(
+                description=("OpenAI SDK retry count. Omit to use the SDK default."),
+                ge=0,
                 default=None,
             ),
         )
@@ -726,6 +751,8 @@ class _Shared:
         supports_schema=False,
         supports_tools=False,
         allows_system_prompt=True,
+        timeout=None,
+        max_retries=None,
     ):
         self.model_id = model_id
         self.key = key
@@ -740,6 +767,8 @@ class _Shared:
         self.can_stream = can_stream
         self.vision = vision
         self.allows_system_prompt = allows_system_prompt
+        self.timeout = timeout
+        self.max_retries = max_retries
 
         self.attachment_types = set()
 
@@ -901,11 +930,29 @@ class _Shared:
         else:
             return openai.OpenAI(**kwargs)
 
+    def get_client_for_prompt(self, key, prompt, *, async_=False):
+        client = self.get_client(key, async_=async_)
+        client_options = {}
+        for name in ("timeout", "max_retries"):
+            value = getattr(self, name, None)
+            if value is not None:
+                client_options[name] = value
+        prompt_options = getattr(prompt, "options", None)
+        for name in ("timeout", "max_retries"):
+            value = getattr(prompt_options, name, None)
+            if value is not None:
+                client_options[name] = value
+        if client_options:
+            client = client.with_options(**client_options)
+        return client
+
     def build_kwargs(self, prompt, stream):
         kwargs = dict(not_nulls(prompt.options))
         json_object = kwargs.pop("json_object", None)
         kwargs.pop("image_detail", None)
         kwargs.pop("chat_completions", None)
+        kwargs.pop("timeout", None)
+        kwargs.pop("max_retries", None)
         if "max_tokens" not in kwargs and self.default_max_tokens is not None:
             kwargs["max_tokens"] = self.default_max_tokens
         if json_object:
@@ -955,7 +1002,7 @@ class Chat(_Shared, KeyModel):
             image_detail=getattr(prompt.options, "image_detail", None),
         )
         kwargs = self.build_kwargs(prompt, stream)
-        client = self.get_client(key)
+        client = self.get_client_for_prompt(key, prompt)
         usage = None
         if stream:
             completion = client.chat.completions.create(
@@ -1073,7 +1120,7 @@ class AsyncChat(_Shared, AsyncKeyModel):
             image_detail=getattr(prompt.options, "image_detail", None),
         )
         kwargs = self.build_kwargs(prompt, stream)
-        client = self.get_client(key, async_=True)
+        client = self.get_client_for_prompt(key, prompt, async_=True)
         usage = None
         if stream:
             completion = await client.chat.completions.create(
@@ -1218,6 +1265,8 @@ class _SharedResponses(_Shared):
             supports_schema=self.supports_schema,
             supports_tools=self.supports_tools,
             allows_system_prompt=self.allows_system_prompt,
+            timeout=self.timeout,
+            max_retries=self.max_retries,
         )
 
     def _build_responses_input(self, prompt, image_detail=None):
@@ -1330,6 +1379,8 @@ class _SharedResponses(_Shared):
         opts.pop("json_object", None)
         opts.pop("chat_completions", None)
         opts.pop("image_detail", None)
+        opts.pop("timeout", None)
+        opts.pop("max_retries", None)
         max_tokens = opts.pop("max_tokens", None)
         reasoning_effort = opts.pop("reasoning_effort", None)
         verbosity = opts.pop("verbosity", None)
@@ -1476,6 +1527,8 @@ class Responses(_SharedResponses, KeyModel):
         supports_schema=False,
         supports_tools=False,
         allows_system_prompt=True,
+        timeout=None,
+        max_retries=None,
     ):
         super().__init__(
             model_id,
@@ -1495,6 +1548,8 @@ class Responses(_SharedResponses, KeyModel):
             supports_schema=supports_schema,
             supports_tools=supports_tools,
             allows_system_prompt=allows_system_prompt,
+            timeout=timeout,
+            max_retries=max_retries,
         )
         self._reasoning = reasoning
         self._verbosity = verbosity
@@ -1506,6 +1561,7 @@ class Responses(_SharedResponses, KeyModel):
             verbosity=verbosity,
             image_detail_original=image_detail_original,
             chat_completions=True,
+            client_options=True,
         )
 
     def execute(
@@ -1537,7 +1593,7 @@ class Responses(_SharedResponses, KeyModel):
         if self._reasoning:
             kwargs["include"] = ["reasoning.encrypted_content"]
 
-        client = self.get_client(key)
+        client = self.get_client_for_prompt(key, prompt)
         usage = None
         had_reasoning = False
         if stream:
@@ -1705,6 +1761,8 @@ class AsyncResponses(_SharedResponses, AsyncKeyModel):
         supports_schema=False,
         supports_tools=False,
         allows_system_prompt=True,
+        timeout=None,
+        max_retries=None,
     ):
         super().__init__(
             model_id,
@@ -1724,6 +1782,8 @@ class AsyncResponses(_SharedResponses, AsyncKeyModel):
             supports_schema=supports_schema,
             supports_tools=supports_tools,
             allows_system_prompt=allows_system_prompt,
+            timeout=timeout,
+            max_retries=max_retries,
         )
         self._reasoning = reasoning
         self._verbosity = verbosity
@@ -1733,6 +1793,7 @@ class AsyncResponses(_SharedResponses, AsyncKeyModel):
             verbosity=verbosity,
             image_detail_original=image_detail_original,
             chat_completions=True,
+            client_options=True,
         )
 
     async def execute(
@@ -1767,7 +1828,7 @@ class AsyncResponses(_SharedResponses, AsyncKeyModel):
         if self._reasoning:
             kwargs["include"] = ["reasoning.encrypted_content"]
 
-        client = self.get_client(key, async_=True)
+        client = self.get_client_for_prompt(key, prompt, async_=True)
         usage = None
         had_reasoning = False
         if stream:
@@ -1942,7 +2003,7 @@ class Completion(Chat):
                 messages.append(cast(Response, prev_response).text())
         messages.append(prompt.prompt)
         kwargs = self.build_kwargs(prompt, stream)
-        client = self.get_client(key)
+        client = self.get_client_for_prompt(key, prompt)
         if stream:
             completion = client.completions.create(
                 model=self.model_name or self.model_id,

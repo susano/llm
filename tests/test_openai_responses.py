@@ -70,6 +70,118 @@ def test_responses_model_is_registered():
     assert "chat_completions" in model.Options.model_fields
 
 
+def test_responses_model_exposes_openai_client_options():
+    model = llm.get_model("gpt-5.5")
+    fields = model.Options.model_fields
+    assert "timeout" in fields
+    assert "max_retries" in fields
+
+    chat_model = llm.get_model("gpt-4o-mini")
+    chat_fields = chat_model.Options.model_fields
+    assert "timeout" not in chat_fields
+    assert "max_retries" not in chat_fields
+
+
+@pytest.mark.parametrize("async_", (False, True))
+def test_responses_client_options_are_applied(monkeypatch, async_):
+    from llm.default_plugins.openai_models import AsyncResponses, Responses
+
+    captured = {}
+
+    class FakeClient:
+        def with_options(self, **kwargs):
+            captured.update(kwargs)
+            return "configured-client"
+
+    class FakeOptions:
+        timeout = 12.5
+        max_retries = 0
+
+    class FakePrompt:
+        options = FakeOptions()
+
+    model = (
+        AsyncResponses("gpt-test", timeout=30, max_retries=1)
+        if async_
+        else Responses("gpt-test", timeout=30, max_retries=1)
+    )
+
+    def fake_get_client(key, *, async_=False):
+        captured["async_"] = async_
+        return FakeClient()
+
+    monkeypatch.setattr(model, "get_client", fake_get_client)
+
+    assert (
+        model.get_client_for_prompt("test", FakePrompt(), async_=async_)
+        == "configured-client"
+    )
+    assert captured == {"async_": async_, "timeout": 12.5, "max_retries": 0}
+
+
+@pytest.mark.parametrize("async_", (False, True))
+def test_responses_client_options_use_model_defaults(monkeypatch, async_):
+    from llm.default_plugins.openai_models import AsyncResponses, Responses
+
+    captured = {}
+
+    class FakeClient:
+        def with_options(self, **kwargs):
+            captured.update(kwargs)
+            return "configured-client"
+
+    class FakeOptions:
+        pass
+
+    class FakePrompt:
+        options = FakeOptions()
+
+    model = (
+        AsyncResponses("gpt-test", timeout=30, max_retries=1)
+        if async_
+        else Responses("gpt-test", timeout=30, max_retries=1)
+    )
+
+    def fake_get_client(key, *, async_=False):
+        captured["async_"] = async_
+        return FakeClient()
+
+    monkeypatch.setattr(model, "get_client", fake_get_client)
+
+    assert (
+        model.get_client_for_prompt("test", FakePrompt(), async_=async_)
+        == "configured-client"
+    )
+    assert captured == {"async_": async_, "timeout": 30, "max_retries": 1}
+
+
+def test_extra_openai_responses_models_configure_client_options(user_path):
+    from llm.default_plugins.openai_models import AsyncResponses, Responses
+
+    config_path = user_path / "extra-openai-models.yaml"
+    config_path.write_text(
+        """
+- model_id: gpt-5.5-pro
+  model_name: gpt-5.5-pro
+  responses: true
+  reasoning: true
+  timeout: 12.5
+  max_retries: 0
+""",
+        "utf-8",
+    )
+
+    model = llm.get_model("gpt-5.5-pro")
+    async_model = llm.get_async_model("gpt-5.5-pro")
+
+    assert isinstance(model, Responses)
+    assert isinstance(async_model, AsyncResponses)
+    assert model.timeout == 12.5
+    assert model.max_retries == 0
+    assert async_model.timeout == 12.5
+    assert async_model.max_retries == 0
+
+
 def test_chat_completions_opt_out_dispatches_to_chat(httpx_mock):
     """When chat_completions=1 is passed, the request must hit
     /v1/chat/completions, not /v1/responses."""
@@ -92,8 +204,18 @@ def test_chat_completions_opt_out_dispatches_to_chat(httpx_mock):
         headers={"Content-Type": "application/json"},
     )
     model = llm.get_model("gpt-5.5")
-    response = model.prompt("hello", stream=False, chat_completions=True, key="test")
+    response = model.prompt(
+        "hello",
+        stream=False,
+        chat_completions=True,
+        timeout=12.5,
+        max_retries=0,
+        key="test",
+    )
     assert response.text() == "hi from chat"
+    request_body = json.loads(httpx_mock.get_requests()[-1].content)
+    assert "timeout" not in request_body
+    assert "max_retries" not in request_body
 
 
 def test_default_routes_to_responses_endpoint(httpx_mock):
@@ -138,6 +260,55 @@ def test_default_routes_to_responses_endpoint(httpx_mock):
     request_body = json.loads(requests[-1].content)
     assert request_body["include"] == ["reasoning.encrypted_content"]
     assert request_body["reasoning"] == {"summary": "auto"}
+
+
+def test_responses_client_options_not_sent_to_api(httpx_mock):
+    httpx_mock.add_response(
+        method="POST",
+        url="https://api.openai.com/v1/responses",
+        json={
+            "id": "resp_test_1",
+            "object": "response",
+            "created_at": 1,
+            "model": "gpt-5.5",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "hi from responses",
+                            "annotations": [],
+                        }
+                    ],
+                }
+            ],
+            "usage": {
+                "input_tokens": 5,
+                "output_tokens": 3,
+                "total_tokens": 8,
+            },
+            "status": "completed",
+        },
+        headers={"Content-Type": "application/json"},
+    )
+
+    model = llm.get_model("gpt-5.5")
+    response = model.prompt(
+        "hello",
+        stream=False,
+        timeout=7200,
+        max_retries=0,
+        key="test",
+    )
+
+    assert response.text() == "hi from responses"
+    request_body = json.loads(httpx_mock.get_requests()[-1].content)
+    assert "timeout" not in request_body
+    assert "max_retries" not in request_body
 
 
 def test_hide_reasoning_omits_reasoning_summary_from_responses_request(httpx_mock):
@@ -373,6 +544,22 @@ def test_responses_kwargs_packs_reasoning_and_verbosity():
     kwargs = model._build_responses_kwargs(p, stream=False)
     assert kwargs["reasoning"] == {"summary": "auto", "effort": "low"}
     assert kwargs["text"]["verbosity"] == "low"
+
+
+def test_responses_kwargs_omits_openai_client_options():
+    model = llm.get_model("gpt-5.5")
+    options = model.Options(timeout=7200, max_retries=0)
+
+    class FakePrompt:
+        pass
+
+    p = FakePrompt()
+    p.options = options
+    p.tools = []
+    p.schema = None
+    kwargs = model._build_responses_kwargs(p, stream=False)
+    assert "timeout" not in kwargs
+    assert "max_retries" not in kwargs
 
 
 def test_responses_kwargs_sets_reasoning_summary_without_effort():
